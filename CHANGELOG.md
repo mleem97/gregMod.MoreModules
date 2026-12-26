@@ -10,6 +10,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/de/1.0.0/). Version: see [
 
 ## [Unreleased]
 
+### Fixed
+
+- Restore custom module and box templates before load, including after an invalidated template holder.
+- Record custom IDs when a module leaves its box, preserve them on insertion and repair unique non-vanilla tiers before saving without converting vanilla twins.
+- Reset module IDs when returned to boxes. Preserve stable IDs and use positional Harmony getter arguments.
+- Support both observed shop initialization signatures without pre-spawning items on the current checkout-based path.
+
+Based in part on the persistence work in PR #1 by falon1000; adapted to the current main branch.
+
 ### Changed
 
 - Sibling detection now only yields to gregMod.RealisticModules when its `Enabled=true` (v1.0.19).

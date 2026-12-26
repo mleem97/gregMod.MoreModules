@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net6.0</TargetFramework><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../src/ModuleRegistry.cs" Link="ModuleRegistry.cs" />
+    <Compile Include="../../src/ModuleIdentity.cs" Link="ModuleIdentity.cs" />
+  </ItemGroup>
+</Project>

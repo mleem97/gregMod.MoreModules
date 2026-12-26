@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using HarmonyLib;
 using Il2Cpp;
 using MelonLoader;
@@ -16,9 +17,8 @@ namespace GregModMoreModules
     {
         private static void Postfix(MainGameManager __instance)
         {
-            if (Core.s_disabledBySibling) return;
             MelonLogger.Msg("MainGameManager.Awake → setting up registry.");
-            Core.SetupRegistry(__instance);
+            Core.SetupRegistry(__instance, resetTemplates: true);
         }
     }
 
@@ -33,23 +33,7 @@ namespace GregModMoreModules
         private static void Postfix(MainGameManager __instance)
         {
             if (Core.s_disabledBySibling) return;
-            var arr = __instance.sfpPrefabs;
-            int len = arr?.Length ?? 0;
-
-            if (len > 0 && !ModuleRegistry.Entries.ContainsKey(len - 1))
-            {
-                MelonLogger.Warning("sfpPrefabs was RESET — re-extending in Start.");
-                Core.SetupRegistry(__instance);
-                return;
-            }
-            // Box array can be reset independently — re-extend without full setup.
-            var boxes = __instance.sfpsBoxedPrefab;
-            int wantLen = Core.MOD_ID_BASE + ModuleList.All.Length;
-            if (boxes == null || boxes.Length < wantLen)
-            {
-                MelonLogger.Warning("sfpsBoxedPrefab was RESET — re-extending in Start.");
-                Core.ExtendBoxPrefabs(__instance);
-            }
+            Core.EnsureRegistry(__instance);
         }
     }
 
@@ -62,6 +46,11 @@ namespace GregModMoreModules
     [HarmonyPatch(typeof(MainGameManager), nameof(MainGameManager.OnLoad))]
     internal static class PatchMainGameManagerOnLoad
     {
+        private static void Prefix(MainGameManager __instance)
+        {
+            Core.EnsureRegistry(__instance);
+        }
+
         private static void Postfix()
         {
             if (Core.s_disabledBySibling) return;
@@ -79,23 +68,24 @@ namespace GregModMoreModules
     [HarmonyPatch(typeof(MainGameManager), nameof(MainGameManager.GetSfpPrefab))]
     internal static class PatchGetSfpPrefab
     {
-        private static bool Prefix(int prefabID, ref GameObject __result)
+        private static bool Prefix(MainGameManager __instance, int __0, ref GameObject __result)
         {
-            if (Core.s_disabledBySibling) return true;
-            if (!ModuleRegistry.TryGet(prefabID, out var entry)) return true;
-            var mgm = MainGameManager.instance;
+            int prefabID = __0;
+            if (Core.s_disabledBySibling || !Core.IsModuleSaveId(prefabID)) return true;
+            var mgm = __instance;
             if (mgm == null) return true;
             try
             {
                 Core.EnsureRegistry(mgm);
+                if (!ModuleRegistry.TryGet(prefabID, out var entry)) return true;
                 var arr = mgm.sfpPrefabs;
-                if (arr != null && prefabID >= 0 && prefabID < arr.Length && arr[prefabID] != null)
+                if (arr != null && prefabID >= 0 && prefabID < arr.Length && Core.IsUsableTemplate(arr[prefabID]))
                 {
                     __result = arr[prefabID];
                     return false;
                 }
                 __result = Core.BuildModulePrefab(mgm, prefabID, entry,
-                    Core.TemplateHolder != null ? Core.TemplateHolder.transform : null);
+                    Core.GetTemplateParent());
                 if (__result != null) __result.name = $"SFPModule_template_{prefabID}";
                 if (__result != null) return false;
             }
@@ -110,23 +100,24 @@ namespace GregModMoreModules
     [HarmonyPatch(typeof(MainGameManager), nameof(MainGameManager.GetSfpBoxPrefab))]
     internal static class PatchGetSfpBoxPrefab
     {
-        private static bool Prefix(int prefabID, ref GameObject __result)
+        private static bool Prefix(MainGameManager __instance, int __0, ref GameObject __result)
         {
-            if (Core.s_disabledBySibling) return true;
-            if (!ModuleRegistry.TryGet(prefabID, out var entry)) return true;
-            var mgm = MainGameManager.instance;
+            int prefabID = __0;
+            if (Core.s_disabledBySibling || !Core.IsModuleSaveId(prefabID)) return true;
+            var mgm = __instance;
             if (mgm == null) return true;
             try
             {
                 Core.EnsureRegistry(mgm);
+                if (!ModuleRegistry.TryGet(prefabID, out var entry)) return true;
                 var arr = mgm.sfpsBoxedPrefab;
-                if (arr != null && prefabID >= 0 && prefabID < arr.Length && arr[prefabID] != null)
+                if (arr != null && prefabID >= 0 && prefabID < arr.Length && Core.IsUsableTemplate(arr[prefabID]))
                 {
                     __result = arr[prefabID];
                     return false;
                 }
                 __result = Core.BuildBoxPrefab(mgm, prefabID, entry,
-                    Core.TemplateHolder != null ? Core.TemplateHolder.transform : null);
+                    Core.GetTemplateParent());
                 if (__result != null) __result.name = $"SFPBox_template_{prefabID}";
                 if (__result != null) return false;
             }
@@ -186,6 +177,17 @@ namespace GregModMoreModules
                 return false;
             }
 
+            // The game changed Initialize from a seven-argument, pre-spawned
+            // cart to a six-argument delivery-on-checkout cart. Bind the real
+            // runtime API rather than link against a stale interop signature.
+            var initialize = AccessTools.Method(typeof(ShopCartItem), "Initialize", new[]
+            {
+                typeof(ComputerShop), typeof(string), typeof(int), typeof(int),
+                typeof(PlayerManager.ObjectInHand), typeof(Il2CppSystem.Nullable<Color>)
+            });
+            if (initialize == null)
+                return AddLegacyCartItem(shop, itemID, price, itemType, displayName);
+
             var existingCartItem = FindExistingCartItem(shop, itemID, itemType);
             if (existingCartItem != null)
             {
@@ -207,11 +209,70 @@ namespace GregModMoreModules
             }
 
             var noCustomColor = new Il2CppSystem.Nullable<Color>();
-            cartItem.Initialize(shop, displayName, itemID, price, itemType, noCustomColor);
+            try
+            {
+                initialize.Invoke(cartItem, new object[] { shop, displayName, itemID, price, itemType, noCustomColor });
+            }
+            catch (System.Exception ex)
+            {
+                Object.Destroy(cartObject);
+                MelonLogger.Error("Shop cart initialization failed: " + ex);
+                return false;
+            }
             shop.cartUIItems.Add(cartItem);
             shop.UpdateCartTotal();
 
             MelonLogger.Msg($"Custom cart item created: itemID={itemID}, quantity={cartItem.Quantity}");
+            return true;
+        }
+
+        // Only reached on the historical seven-argument cart API.
+        private static bool AddLegacyCartItem(ComputerShop shop, int itemID, int price,
+                                              PlayerManager.ObjectInHand itemType, string displayName)
+        {
+            var init = AccessTools.Method(typeof(ShopCartItem), "Initialize", new[]
+            {
+                typeof(ComputerShop), typeof(string), typeof(int), typeof(int),
+                typeof(PlayerManager.ObjectInHand), typeof(int), typeof(Il2CppSystem.Nullable<Color>)
+            });
+            var spawn = AccessTools.Method(typeof(ComputerShop), "SpawnPhysicalItem",
+                new[] { typeof(GameObject), typeof(int), typeof(PlayerManager.ObjectInHand) });
+            var remove = AccessTools.Method(typeof(ComputerShop), "RemoveSpawnedItem", new[] { typeof(int) });
+            var add = AccessTools.Method(typeof(ShopCartItem), "AddSpawnedItem", new[] { typeof(int) });
+            if (init == null || spawn == null || remove == null || add == null)
+            {
+                MelonLogger.Error("Unsupported shop cart API; custom purchase not added.");
+                return false;
+            }
+            var prefab = shop.GetPrefabForItem(itemID, itemType);
+            if (prefab == null) return false;
+            var spawned = spawn.Invoke(shop, new object[] { prefab, price, itemType });
+            // Historical wrapper exposes Il2CppSystem.Nullable<int>.
+            if (!(spawned is Il2CppSystem.Nullable<int> uid) || !uid.HasValue) return false;
+            var existing = FindExistingCartItem(shop, itemID, itemType);
+            GameObject cartObject = null;
+            try
+            {
+                if (existing != null)
+                    add.Invoke(existing, new object[] { uid.Value });
+                else
+                {
+                    cartObject = Object.Instantiate(shop.shopCartItemPrefab, shop.parentForShopCartItems, false);
+                    var item = cartObject.GetComponent<ShopCartItem>();
+                    if (item == null) throw new System.InvalidOperationException("Missing ShopCartItem");
+                    init.Invoke(item, new object[] { shop, displayName, itemID, price, itemType, uid.Value,
+                         new Il2CppSystem.Nullable<Color>() });
+                    shop.cartUIItems.Add(item);
+                }
+            }
+            catch (System.Exception ex)
+            {
+                if (cartObject != null) Object.Destroy(cartObject);
+                try { remove.Invoke(shop, new object[] { uid.Value }); } catch { }
+                MelonLogger.Error("Legacy custom cart initialization failed: " + ex);
+                return false;
+            }
+            shop.UpdateCartTotal();
             return true;
         }
 
@@ -303,13 +364,13 @@ namespace GregModMoreModules
             if ((int)itemType == 9)
             {
                 MelonLogger.Msg($"GetPrefabForItem custom box: itemID={itemID}");
-                __result = Core.BuildBoxPrefab(mgm, itemID, entry);
+                __result = Core.BuildBoxPrefab(mgm, itemID, entry, Core.GetTemplateParent());
                 return false;
             }
             if ((int)itemType == 8)
             {
                 MelonLogger.Msg($"GetPrefabForItem custom module: itemID={itemID}");
-                __result = Core.BuildModulePrefab(mgm, itemID, entry);
+                __result = Core.BuildModulePrefab(mgm, itemID, entry, Core.GetTemplateParent());
                 return false;
             }
 
@@ -337,22 +398,7 @@ namespace GregModMoreModules
             // in between — re-establish both module and box templates first.
             Core.EnsureRegistry(mgm);
 
-            var arr = mgm.sfpPrefabs;
-            if (arr == null) return;
 
-            foreach (var (prefabID, entry) in ModuleRegistry.Entries)
-            {
-                if (prefabID < 0 || prefabID >= arr.Length) continue;
-
-                if (arr[prefabID] == null)
-                {
-                    var template = Core.BuildModulePrefab(mgm, prefabID, entry,
-                                                          Core.TemplateHolder?.transform);
-                    if (template != null)
-                        template.name = $"SFPModule_template_{prefabID}";
-                    arr[prefabID] = template;
-                }
-            }
         }
 
         // Loaded tray/bulk boxes arrive with vanilla slot counts — re-run the
@@ -383,7 +429,42 @@ namespace GregModMoreModules
     // =========================================================================
     internal static class CustomModuleTags
     {
-        internal static readonly System.Collections.Generic.HashSet<int> TakenModuleIds = new();
+        internal static readonly Dictionary<int, (SFPModule Module, int SaveId)> TakenModuleIds = new();
+
+        internal static void MarkExtracted(SFPModule module, int saveId)
+        {
+            if (module == null || !ModuleRegistry.TryGet(saveId, out var entry)) return;
+            var usable = module.GetComponent<UsableObject>();
+            if (usable == null || !Mathf.Approximately(module.speed, entry.SpeedInternal)) return;
+            if (usable.prefabID != entry.BasePrefabID && usable.prefabID != saveId) return;
+            usable.prefabID = saveId;
+            TakenModuleIds[module.GetInstanceID()] = (module, saveId);
+        }
+
+        // Without provenance, never convert a vanilla module that has the
+        // same form factor and speed. Only one non-vanilla matching tier wins.
+        internal static int Resolve(SFPModule module, int currentId, float speed)
+        {
+            if (ModuleRegistry.TryGet(currentId, out var existing) &&
+                existing.ModuleSfpType == module.sfpType &&
+                Mathf.Approximately(existing.SpeedInternal, speed))
+                return currentId;
+            if (TakenModuleIds.TryGetValue(module.GetInstanceID(), out var tagged) &&
+                tagged.Module != null && tagged.Module == module &&
+                ModuleRegistry.TryGet(tagged.SaveId, out var exact) &&
+                exact.ModuleSfpType == module.sfpType &&
+                Mathf.Approximately(exact.SpeedInternal, speed))
+                return tagged.SaveId;
+            var manager = MainGameManager.instance;
+            var arr = manager != null ? manager.sfpPrefabs : null;
+            // Do not guess if the corresponding vanilla template is absent.
+            if (arr == null || currentId < 0 || currentId >= Core.MOD_ID_BASE ||
+                currentId >= arr.Length || arr[currentId] == null) return -1;
+            var vanilla = arr[currentId].GetComponent<SFPModule>();
+            if (vanilla == null) return -1;
+            return ModuleIdentity.FindUniqueVariant(currentId, module.sfpType, speed, vanilla.speed,
+                ModuleRegistry.Entries, Mathf.Approximately);
+        }
     }
 
     [HarmonyPatch(typeof(SFPBox), nameof(SFPBox.TakeSFPFromBox))]
@@ -391,48 +472,161 @@ namespace GregModMoreModules
     {
         private static void Postfix(SFPBox __instance, SFPModule __result)
         {
-            if (Core.s_disabledBySibling) return;
-            if (__instance == null || __result == null) return;
-            int boxType = -1;
-            try { boxType = __instance.sfpBoxType; } catch { return; }
-            if (!ModuleRegistry.TryGet(boxType, out _)) return;
-            try { CustomModuleTags.TakenModuleIds.Add(__result.GetInstanceID()); } catch { }
+            if (Core.s_disabledBySibling || __instance == null || __result == null) return;
+            try
+            {
+                if (!__result.isInTheBox)
+                    CustomModuleTags.MarkExtracted(__result, __instance.sfpBoxType);
+            }
+            catch (System.Exception ex) { MelonLogger.Warning("TakeSFPFromBox: " + ex.Message); }
+        }
+    }
+
+    // Player pickup uses RemoveSFPFromBox. Compare the hand before/after so
+    // an unrelated vanilla module of the same speed is never converted.
+    [HarmonyPatch(typeof(SFPBox), nameof(SFPBox.RemoveSFPFromBox))]
+    internal static class PatchRemoveSFPFromBox
+    {
+        private static void Prefix(SFPBox __instance, out HashSet<int> __state)
+        {
+            __state = null;
+            if (Core.s_disabledBySibling || __instance == null ||
+                !ModuleRegistry.TryGet(__instance.sfpBoxType, out _)) return;
+            var before = new HashSet<int>();
+            try
+            {
+                var hand = PlayerManager.instance?.objectInHandGO;
+                if (hand != null)
+                    foreach (var go in hand)
+                        if (go != null) before.Add(go.GetInstanceID());
+                // Record box contents separately so an already-held custom module
+                // still has provable box provenance when the native method begins.
+                foreach (var m in __instance.GetComponentsInChildren<SFPModule>(true))
+                    if (m != null) before.Remove(m.gameObject.GetInstanceID());
+                __state = before;
+            }
+            catch (System.Exception ex) { MelonLogger.Warning("RemoveSFP snapshot: " + ex.Message); }
+        }
+
+        private static void Postfix(SFPBox __instance, HashSet<int> __state)
+        {
+            if (__state == null || Core.s_disabledBySibling) return;
+            try
+            {
+                var hand = PlayerManager.instance?.objectInHandGO;
+                if (hand == null) return;
+                foreach (var go in hand)
+                {
+                    if (go == null) continue;
+                    var m = go.GetComponent<SFPModule>();
+                    if (m == null || m.isInTheBox) continue;
+                    if (__state.Contains(go.GetInstanceID()))
+                    {
+                        var u = m.GetComponent<UsableObject>();
+                        if (u == null || CustomModuleTags.Resolve(m, u.prefabID, m.speed) != __instance.sfpBoxType)
+                            continue;
+                    }
+                    CustomModuleTags.MarkExtracted(m, __instance.sfpBoxType);
+                }
+            }
+            catch (System.Exception ex) { MelonLogger.Warning("RemoveSFP relabel: " + ex.Message); }
+        }
+    }
+
+    [HarmonyPatch(typeof(CableLink), nameof(CableLink.InsertSFP))]
+    internal static class PatchRememberInsertedModule
+    {
+        [HarmonyPriority(Priority.First)]
+        private static void Prefix(float speed, SFPModule module)
+        {
+            if (Core.s_disabledBySibling || module == null) return;
+            try
+            {
+                var usable = module.GetComponent<UsableObject>();
+                if (usable == null) return;
+                int id = CustomModuleTags.Resolve(module, usable.prefabID, speed);
+                if (id >= 0) CustomModuleTags.TakenModuleIds[module.GetInstanceID()] = (module, id);
+            }
+            catch (System.Exception ex) { MelonLogger.Warning("InsertSFP identity: " + ex.Message); }
         }
     }
 
     [HarmonyPatch(typeof(CableLink), nameof(CableLink.InsertSFP))]
     internal static class PatchCableLinkInsertSFP
     {
+        // Run after other normal-priority prefixes but before the game saves
+        // the inserted module. Provenance also survives a conflicting relabel.
+        [HarmonyPriority(Priority.Last)]
         private static void Prefix(float speed, SFPModule module)
         {
-            if (Core.s_disabledBySibling) return;
-            var usableObj = module?.GetComponent<UsableObject>();
-            if (usableObj == null) return;
-
-            int currentPrefabID = -1;
-            try { currentPrefabID = usableObj.prefabID; } catch { return; }
-
-            int moduleInstanceId = -1;
-            try { moduleInstanceId = module.GetInstanceID(); } catch { }
-
-            int speedUsers = 0;
-            foreach (var (_, other) in ModuleRegistry.Entries)
+            if (Core.s_disabledBySibling || module == null) return;
+            try
             {
-                if (Mathf.Approximately(speed, other.SpeedInternal)) speedUsers++;
+                var usable = module.GetComponent<UsableObject>();
+                if (usable == null) return;
+                int id = CustomModuleTags.Resolve(module, usable.prefabID, speed);
+                if (id >= 0) usable.prefabID = id;
             }
-
-            bool tagged = moduleInstanceId >= 0 && CustomModuleTags.TakenModuleIds.Contains(moduleInstanceId);
-
-            foreach (var (prefabID, entry) in ModuleRegistry.Entries)
-            {
-                if (!Mathf.Approximately(speed, entry.SpeedInternal)) continue;
-                if (currentPrefabID != entry.BasePrefabID || currentPrefabID == prefabID) continue;
-                if (speedUsers > 1 && !tagged) continue;
-                usableObj.prefabID = prefabID;
-                try { CustomModuleTags.TakenModuleIds.Remove(moduleInstanceId); } catch { }
-                break;
-            }
+            catch (System.Exception ex) { MelonLogger.Warning("InsertSFP relabel: " + ex.Message); }
         }
+    }
+
+    [HarmonyPatch(typeof(SaveSystem), nameof(SaveSystem.SaveGame))]
+    internal static class PatchSaveRelabelModules
+    {
+        private static void Prefix()
+        {
+            if (Core.s_disabledBySibling) return;
+            try
+            {
+                foreach (var module in Resources.FindObjectsOfTypeAll<SFPModule>())
+                {
+                    try
+                    {
+                        if (module == null || module.isInTheBox || !module.gameObject.scene.IsValid()) continue;
+                        if (Core.IsTemplate(module.transform)) continue;
+                        var usable = module.GetComponent<UsableObject>();
+                        if (usable == null) continue;
+                        int id = CustomModuleTags.Resolve(module, usable.prefabID, module.speed);
+                        if (id >= 0 && id != usable.prefabID) usable.prefabID = id;
+                    }
+                    catch (System.Exception ex) { MelonLogger.Warning("Save module: " + ex.Message); }
+                }
+            }
+            catch (System.Exception ex) { MelonLogger.Warning("Save module scan: " + ex.Message); }
+        }
+    }
+
+    internal static class BoxReturnReset
+    {
+        internal static void ResetChildren(SFPBox box)
+        {
+            if (Core.s_disabledBySibling || box == null) return;
+            try
+            {
+                foreach (var module in box.GetComponentsInChildren<SFPModule>(true))
+                {
+                    if (module == null) continue;
+                    var usable = module.GetComponent<UsableObject>();
+                    if (usable != null && ModuleRegistry.TryGet(usable.prefabID, out var entry))
+                        usable.prefabID = entry.BasePrefabID;
+                    CustomModuleTags.TakenModuleIds.Remove(module.GetInstanceID());
+                }
+            }
+            catch (System.Exception ex) { MelonLogger.Warning("Return SFP: " + ex.Message); }
+        }
+    }
+
+    [HarmonyPatch(typeof(SFPBox), nameof(SFPBox.ReturnSFPDirectly))]
+    internal static class PatchReturnSFPDirectly
+    {
+        private static void Postfix(SFPBox __instance) => BoxReturnReset.ResetChildren(__instance);
+    }
+
+    [HarmonyPatch(typeof(SFPBox), nameof(SFPBox.InsertSFPBackIntoBox))]
+    internal static class PatchInsertSFPBackIntoBox
+    {
+        private static void Postfix(SFPBox __instance) => BoxReturnReset.ResetChildren(__instance);
     }
 
     // =========================================================================
