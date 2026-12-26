@@ -13,6 +13,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- MelonLoader -->
     <Reference Include="MelonLoader">
       <HintPath>references/MelonLoader.dll</HintPath>

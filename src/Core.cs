@@ -47,6 +47,43 @@ namespace GregModMoreModules
         // activeInHierarchy = false, so the game's UsableObject tracker ignores them.
         // Object.Instantiate still produces active clones from inactive-hierarchy objects.
         internal static GameObject TemplateHolder { get; private set; }
+
+        internal static Transform GetTemplateParent()
+        {
+            try
+            {
+                if (TemplateHolder != null && TemplateHolder.transform != null)
+                    return TemplateHolder.transform;
+            }
+            catch (System.Exception ex)
+            {
+                MelonLogger.Warning("TemplateHolder expired: " + ex.Message);
+            }
+            TemplateHolder = new GameObject("gregModMoreModules_TemplateHolder");
+            TemplateHolder.SetActive(false);
+            Object.DontDestroyOnLoad(TemplateHolder);
+            return TemplateHolder.transform;
+        }
+
+        internal static bool IsTemplate(Transform transform)
+        {
+            return TemplateHolder != null && transform != null &&
+                transform.IsChildOf(TemplateHolder.transform);
+        }
+
+        internal static bool IsUsableTemplate(GameObject go)
+        {
+            try { return go != null && IsTemplate(go.transform); }
+            catch { return false; }
+        }
+
+        internal static bool IsModuleSaveId(int id)
+        {
+            foreach (var def in ModuleList.All)
+                if (def.SaveId == id) return true;
+            return false;
+        }
+
         private static readonly Dictionary<int, int> ExtendedShopRowsByParent = new Dictionary<int, int>();
 
         // True when gregMod.RealisticModules is loaded: the successor owns the
@@ -183,7 +220,7 @@ namespace GregModMoreModules
         // Called from PatchMainGameManagerAwake — the earliest point where
         // sfpPrefabs is populated, guaranteed to run before OnLoad() restores saves.
         // -----------------------------------------------------------------------
-        internal static void SetupRegistry(MainGameManager mgm)
+        internal static void SetupRegistry(MainGameManager mgm, bool resetTemplates = false)
         {
             // Mutual exclusion: gregMod.RealisticModules owns the module
             // catalog. If it is loaded, stay inert so tiers/buttons/prefabs
@@ -254,11 +291,12 @@ namespace GregModMoreModules
             DumpVanillaCatalog(mgm);
 
             // Create/recreate the inactive holder that hides templates from the world system.
-            if (TemplateHolder != null)
-                Object.Destroy(TemplateHolder);
-            TemplateHolder = new GameObject("gregModMoreModules_TemplateHolder");
-            TemplateHolder.SetActive(false);
-            Object.DontDestroyOnLoad(TemplateHolder);
+            if (resetTemplates)
+            {
+                try { if (TemplateHolder != null) Object.Destroy(TemplateHolder); } catch { }
+                TemplateHolder = null;
+            }
+            var templateParent = GetTemplateParent();
 
             if (vanillaCount > MOD_ID_BASE)
             {
@@ -318,10 +356,18 @@ namespace GregModMoreModules
 
                 // Store a template at sfpPrefabs[id] so LoadSFPsFromSave (which does
                 // direct array access) can find the prefab during save loading.
-                var template = BuildModulePrefab(mgm, id, entry, TemplateHolder.transform);
-                if (template != null)
-                    template.name = $"SFPModule_template_{id}";
-                extended[id] = template;
+                try
+                {
+                    var template = id < sfpPrefabs.Length && IsUsableTemplate(sfpPrefabs[id])
+                        ? sfpPrefabs[id]
+                        : BuildModulePrefab(mgm, id, entry, templateParent);
+                    if (template != null) template.name = $"SFPModule_template_{id}";
+                    extended[id] = template;
+                }
+                catch (System.Exception ex)
+                {
+                    MelonLogger.Error($"Build module template {id}: {ex.Message}");
+                }
 
                 MelonLogger.Msg($"Registered '{def.DisplayName}': " +
                                 $"prefabID={id}, {def.SpeedGbps} Gbps, sfpType={formSfpType}");
@@ -363,7 +409,7 @@ namespace GregModMoreModules
                     bool missing = false;
                     foreach (var (prefabID, _) in ModuleRegistry.Entries)
                     {
-                        if (prefabID < 0 || prefabID >= boxPrefabs.Length || boxPrefabs[prefabID] == null)
+                        if (prefabID < 0 || prefabID >= boxPrefabs.Length || !IsUsableTemplate(boxPrefabs[prefabID]))
                         { missing = true; break; }
                     }
                     if (!missing) return;
@@ -379,11 +425,11 @@ namespace GregModMoreModules
                 foreach (var (prefabID, entry) in ModuleRegistry.Entries)
                 {
                     if (prefabID < 0 || prefabID >= wantLen) continue;
-                    if (extendedBox[prefabID] != null) continue;
+                    if (IsUsableTemplate(extendedBox[prefabID])) continue;
                     try
                     {
                         var boxTemplate = BuildBoxPrefab(mgm, prefabID, entry,
-                            TemplateHolder != null ? TemplateHolder.transform : null);
+                            GetTemplateParent());
                         if (boxTemplate != null)
                             boxTemplate.name = $"SFPBox_template_{prefabID}";
                         extendedBox[prefabID] = boxTemplate;
@@ -414,12 +460,14 @@ namespace GregModMoreModules
             {
                 var mods = mgm.sfpPrefabs;
                 int wantLen = CustomArrayLength();
-                bool needSetup = mods == null || mods.Length < wantLen || ModuleRegistry.Entries.Count == 0;
+                GetTemplateParent();
+                bool needSetup = mods == null || mods.Length < wantLen ||
+                    ModuleRegistry.Entries.Count != ModuleList.All.Length;
                 if (!needSetup)
                 {
                     foreach (var (prefabID, _) in ModuleRegistry.Entries)
                     {
-                        if (prefabID < 0 || prefabID >= mods.Length || mods[prefabID] == null)
+                        if (prefabID < 0 || prefabID >= mods.Length || !IsUsableTemplate(mods[prefabID]))
                         { needSetup = true; break; }
                     }
                 }
@@ -430,7 +478,7 @@ namespace GregModMoreModules
                 }
                 ExtendBoxPrefabs(mgm);
             }
-            catch { }
+            catch (System.Exception ex) { MelonLogger.Warning("EnsureRegistry failed: " + ex.Message); }
         }
 
         // sfpType of the vanilla prefab with the definition's BasePrefabID
@@ -471,7 +519,7 @@ namespace GregModMoreModules
             int bestBoxType = -1;
             int lastNonNull = -1;
 
-            for (int i = 0; i < boxes.Length; i++)
+            for (int i = 0; i < boxes.Length && i < MOD_ID_BASE; i++)
             {
                 var go = boxes[i];
                 if (go == null) continue;
@@ -594,7 +642,7 @@ namespace GregModMoreModules
 
             // Fall back to the last non-null box (highest vanilla boxType).
             if (baseBox == null)
-                for (int i = boxPrefabs.Length - 1; i >= 0; i--)
+                for (int i = System.Math.Min(boxPrefabs.Length, MOD_ID_BASE) - 1; i >= 0; i--)
                     if (boxPrefabs[i] != null) { baseBox = boxPrefabs[i]; break; }
 
             if (baseBox == null)
